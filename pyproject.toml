@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "football-review"
+version = "0.1.0.dev0"
+description = "Windows 离线足球比赛标记、复盘与集锦导出工具"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "PySide6>=6.9.2,<7",
+    "python-mpv>=1.0.8,<2",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8,<10"]
+bundle = ["pyinstaller>=6.11,<7"]
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["app", "app.*"]
+namespaces = false
+
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-ra --strict-config --strict-markers"
+markers = [
+    "media: 需要真实 ffmpeg 和 ffprobe 的媒体集成测试",
+    "gui: 需要 Qt 应用和桌面会话的交互或播放测试",
+    "packaged: 需要 Windows 离线构建产物的冒烟测试",
+]

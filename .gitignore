@@ -1,0 +1,44 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Build & Packaging
+build/
+dist/
+*.spec.bak
+
+# Local vendor binaries (download or place locally; do not commit large DLL/EXE)
+vendor/
+*.dll
+*.exe
+
+# Generated media fixtures & local test exports
+tests/fixtures/*.mp4
+tests/fixtures/*.mkv
+tests/fixtures/*.mov
+*.fproj
+*.fproj-wal
+*.fproj-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+tmp/
+output/
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

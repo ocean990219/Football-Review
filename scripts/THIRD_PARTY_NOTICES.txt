@@ -1,0 +1,28 @@
+FootballReview V0.1 | Windows offline distribution
+
+This directory includes third-party software. Copyright belongs to the respective
+authors. Keep the complete directory, including _internal/licenses, together.
+
+* CPython, Python Software Foundation and contributors. Python license and
+  incorporated notices are in licenses/python. https://www.python.org/
+* SQLite, public domain. https://www.sqlite.org/
+* Qt 6, Qt for Python (PySide6 and Shiboken6), The Qt Company Ltd. and
+  contributors. Shared libraries and plugins, GNU LGPL version 3.
+  https://www.qt.io/ and https://download.qt.io/official_releases/
+  See licenses/LGPL-3.0.txt and the GNU GPL version 3 text in licenses/ffmpeg/LICENSE.
+  Qt Multimedia uses its own FFmpeg shared libraries in PySide6.
+* FFmpeg libraries and tools, the FFmpeg developers. The standalone ffmpeg.exe
+  and ffprobe.exe are Gyan full builds including libx264 (VideoLAN and x264
+  developers). See licenses/ffmpeg/LICENSE and licenses/ffmpeg/README.txt for
+  GNU GPL version 3, build configuration, credits and included libraries.
+  https://ffmpeg.org/  https://www.gyan.dev/ffmpeg/builds/  https://www.videolan.org/
+  Run the bundled ffmpeg.exe -version and -buildconf to identify the exact build.
+* python-mpv binding, Copyright (C) 2017-2024 Sebastian Götte, GPL v2 or later
+  or LGPL v2.1 or later. See licenses/python-mpv and https://github.com/jaseg/python-mpv.
+  This distribution does not include a libmpv DLL.
+* PyInstaller bootloader, PyInstaller Development Team and contributors.
+  See licenses/pyinstaller/COPYING.txt for the GPL and bootloader exception.
+  https://pyinstaller.org/
+
+The accompanying third-party software is provided without warranty as described
+in its respective license. The links above identify the upstream projects.
