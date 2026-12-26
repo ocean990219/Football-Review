@@ -1,19 +1,22 @@
 """复盘工作区。项目版本、素材播放会话和筛选视图分别维护。"""
 
+from collections.abc import Callable
+from concurrent.futures import Future
 from functools import partial
 from pathlib import Path
 from time import time_ns
+from typing import Protocol
 
-from PySide6.QtCore import QSignalBlocker, Qt
+from PySide6.QtCore import QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QCloseEvent
 from PySide6.QtWidgets import (
     QHBoxLayout, QLabel, QMainWindow, QMessageBox, QScrollArea,
-    QSplitter, QVBoxLayout, QWidget,
+    QSplitter, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from app.core.clips import create_manual_clip, trim_clip
 from app.core.events import EVENT_TYPES, EventType, mark, update_event
-from app.core.models import Asset, ExportOptions, Project, ReviewPlan
+from app.core.models import Asset, Clip, ExportOptions, Project, ReviewPlan
 from app.core.plan import MissingAsset, playlist_plan, single_plan
 from app.core.playlist import add_clip, find_overlaps, move_item, remove_item
 from app.core.ports import (
@@ -28,15 +31,29 @@ from .player_view import PlayerFactory, PlayerView
 from .playlist_view import PlaylistView
 from .project_actions import ProjectActions
 from .shortcuts import ShortcutRouter
+from .tactics import TacticsPanel
+
+
+class PreviewService(Protocol):
+    """后台合成单段快照，结果只供当前会话播放。"""
+
+    def request(self, plan: ReviewPlan, version: int) -> Future[Asset]: ...
+    def cancel(self) -> None: ...
+    def clear(self) -> None: ...
+    def shutdown(self) -> None: ...
+    def wait_for_shutdown(self) -> None: ...
 
 
 class MainWindow(QMainWindow):
     """入口注入所有服务。操作失败保留现有编辑版本并显示原因。"""
 
+    _cache_done = Signal(int, int, object)
+
     def __init__(
         self, repository: ProjectRepository, prober: MediaProber,
         factory: PlayerFactory, exporter: ClipExporter, settings_path: str,
-        settings: SettingsRepository, verify: AssetVerifier,
+        settings: SettingsRepository, verify: AssetVerifier, render: Callable,
+        preview_cache: PreviewService,
     ) -> None:
         super().__init__()
         self._exporter = exporter
@@ -48,10 +65,23 @@ class MainWindow(QMainWindow):
         self.dirty = False
         self._assets: dict[int, Asset] = {}
         self._event_id: int | None = None
+        self._hidden_tactics_clip: Clip | None = None
+        self._cache = preview_cache
+        self._version = self._request = 0
+        self._pending_plan: ReviewPlan | None = None
+        self._autoplay = False
+        self._fallback_reason = ""
+        self._preheat = QTimer(self)
+        self._preheat.setSingleShot(True)
+        self._preheat.setTimerType(Qt.TimerType.PreciseTimer)
+        self._preheat.setInterval(400)
+        self._preheat.timeout.connect(self._warm_preview)
+        self._cache_done.connect(self._preview_ready, Qt.ConnectionType.QueuedConnection)
 
         self.windows = dict(EVENT_TYPES)
         self.files = ProjectActions(self, repository, prober, settings, verify)
-        self.player = PlayerView(factory)
+        self.player = PlayerView(factory, render=render)
+        self.tactics = TacticsPanel(self.player)
         self.events = EventPanel()
         self.clips = ClipList()
         self.editor = ClipEditor()
@@ -60,7 +90,15 @@ class MainWindow(QMainWindow):
         self.actions: dict[str, QAction] = {}
         self._menus()
         self._router = ShortcutRouter(self, self._dispatch, self.playlist.list)
+        self._router.comparison_ended.connect(self.tactics.end_comparison)
+        self.player.expand.toggled.connect(self._expand)
+        self.tactics.changed.connect(self._tactics_changed)
+        self.tactics.locate_requested.connect(lambda ms: self._locate(at_ms=ms))
+        self.tactics.activated.connect(lambda: self.tabs.setCurrentIndex(1))
+        self.tactics.message.connect(self._tactics_message)
         self.player.import_requested.connect(self.files.import_files)
+        self.player.precise_button.clicked.connect(self._precise)
+        self.player.precise_failed.connect(self._fallback)
         self.player.state_changed.connect(self.refresh)
         self.player.error.connect(self.files.error)
         self.player.selector.currentIndexChanged.connect(self._switch_asset)
@@ -76,7 +114,10 @@ class MainWindow(QMainWindow):
         self.clips.preview_requested.connect(self._preview)
         self.clips.export_requested.connect(self._choose_export)
         self.clips.loop.toggled.connect(self._toggle_loop)
-        self.editor.load_button.clicked.connect(self._locate)
+        self.clips.filters_cleared.connect(lambda: self.statusBar().showMessage(
+            f"已清除筛选，恢复全部 {len(self.project.clips)} 个片段"))
+        self.editor.load_button.clicked.connect(lambda: self._locate(load=True))
+        self.editor.changed.connect(self.refresh)
         self.editor.in_button.clicked.connect(lambda: self._point(True))
         self.editor.out_button.clicked.connect(lambda: self._point(False))
         self.editor.apply_button.clicked.connect(lambda: self._apply(True))
@@ -109,10 +150,19 @@ class MainWindow(QMainWindow):
         side.setWidgetResizable(True)
         side.setFrameShape(QScrollArea.Shape.NoFrame)
         side.setWidget(self.events)
-        side.setMinimumWidth(390)
-        row.addWidget(side, 1)
+        self.tabs = QTabWidget()
+        self.tabs.setMinimumWidth(390)
+        self.tabs.addTab(side, "事件标记")
+        tactics = QScrollArea()
+        # 点击不接收焦点的样式按钮时，滚动容器也不能抢走原位编辑焦点。
+        tactics.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        tactics.setWidgetResizable(True)
+        tactics.setFrameShape(QScrollArea.Shape.NoFrame)
+        tactics.setWidget(self.tactics)
+        self.tabs.addTab(tactics, "战术标注")
+        row.addWidget(self.tabs, 1)
         area.addWidget(upper)
-        lower = QWidget()
+        lower = self.lower = QWidget()
         bottom = QVBoxLayout(lower)
         bottom.setContentsMargins(0, 0, 0, 0)
         bottom.addWidget(self.editor)
@@ -173,6 +223,11 @@ class MainWindow(QMainWindow):
             }
         """)
 
+    def _expand(self, expanded: bool) -> None:
+        self.tabs.setVisible(not expanded)
+        self.lower.setVisible(not expanded)
+        self.player.expand.setText("⛶ 还原画布 (Tab)" if expanded else "⛶ 放大画布 (Tab)")
+
     def _menus(self) -> None:
         project = self.menuBar().addMenu("项目")
         clip = self.menuBar().addMenu("片段")
@@ -208,6 +263,41 @@ class MainWindow(QMainWindow):
     def _dispatch(self, action: str) -> None:
         if self.closed or self.files.job or self._export:
             return
+        if action == "escape" and self._autoplay:
+            self._cancel_precise()
+            return
+        if action == "expand":
+            self.player.expand.click()
+            return
+        if not self.player.previewing:
+            canvas = self.player.canvas
+            if action == "escape" and self.tactics.escape():
+                return
+            if (action == "play" and canvas.hasFocus()
+                    and (canvas.tool != "select" or self.tactics.selected)):
+                self.tactics.begin_comparison()
+                return
+            if canvas.dragging or self.player.timeline.dragging:
+                return
+            if action == "freeze":
+                self.tactics.insert_freeze()
+                return
+            if action in ("select", "text", "magnifier"):
+                if self.player.can_mark:
+                    self.tactics.choose(action)
+                else:
+                    self._tactics_message(self.player.marking_hint)
+                return
+            if action == "delete_layer":
+                self.tactics.command("delete")
+                return
+            if action in ("duplicate", "undo", "redo"):
+                self.tactics.command(action)
+                return
+        if (action == "trim" and self.clips.selected and self.player.ready
+                and not self.player.previewing and not self.editor.apply_button.isEnabled()):
+            self.files.error("无法应用区间。请核对草稿归属，并设置不同且有效的入出点。")
+            return
         if action in self.actions:
             if self.actions[action].isEnabled():
                 self.actions[action].trigger()
@@ -223,7 +313,7 @@ class MainWindow(QMainWindow):
         if self.closed:
             return
         name = Path(self.project_path).name if self.project_path else "未命名项目"
-        self.setWindowTitle(f"{'* ' if self.dirty else ''}{name}  ·  足球复盘 V0.1")
+        self.setWindowTitle(f"{'* ' if self.dirty else ''}{name}  ·  足球复盘 V0.2")
         self._saved.setText("有未保存的更改" if self.dirty else (
             "已保存" if self.project_path else "新项目"
         ))
@@ -235,7 +325,15 @@ class MainWindow(QMainWindow):
         selected = clip is not None
         normal = not self.player.previewing
         ready = normal and self.player.ready
+        if not self.player.session.active:
+            self._fallback_reason = ""
+        if not available or not ready or self.player.playing:
+            self._cancel_precise()
+        self.player.precise_button.setEnabled(
+            ready and selected and clip.asset_id in self._assets)
         populated = bool(self.project.playlist_items)
+        self.tactics.setEnabled(normal)
+        self.tactics.present()
         self.editor.setEnabled(normal)
         self.playlist.setEnabled(normal)
         self.events.delete_button.setEnabled(normal and self._event_id is not None)
@@ -248,7 +346,8 @@ class MainWindow(QMainWindow):
             ("in", self.editor.in_button, ready),
             ("out", self.editor.out_button, ready),
             ("manual", self.editor.create_button, ready),
-            ("trim", self.editor.apply_button, ready and selected),
+            ("trim", self.editor.apply_button,
+             ready and self.editor.can_apply(clip, self.player.asset_id)),
             ("preview", self.clips.preview_button, selected and normal),
             ("export", self.clips.export_button, selected and normal),
             ("loop", self.clips.loop, not self.player.session.collection),
@@ -262,11 +361,16 @@ class MainWindow(QMainWindow):
             self.actions[action].setEnabled(populated and normal)
 
     def _filter(self) -> None:
-        clip = self.clips.selected
+        clip = self.clips.selected or self._hidden_tactics_clip
         self.clips.populate(self.project, clip.clip_id if clip else None)
 
     def _selection(self) -> None:
         clip = self.clips.selected
+        if clip:
+            self._hidden_tactics_clip = None
+        if clip != self.tactics.clip:
+            self._cancel_precise()
+        self.tactics.bind(self.project, clip or self._hidden_tactics_clip)
         event_id = clip.event_id if clip else None
         if self._event_id != event_id:
             self._event_id = event_id
@@ -276,15 +380,40 @@ class MainWindow(QMainWindow):
 
     def _changed(self, project: Project) -> None:
         if self.project != project:
+            self._version += 1
+            self._cancel_precise()
             self.dirty = True
+        if self.project.clips != project.clips:
+            self._hidden_tactics_clip = None
         self.project = project
         self.events.players.set_project(project)
+        self.tactics.bind(project, self.clips.selected or self._hidden_tactics_clip)
         self.refresh()
 
     def _metadata(self, project: Project) -> None:
         self._changed(project)
         self._filter()
         self.playlist.describe(project)
+
+    def _tactics_changed(self, project: Project) -> None:
+        if len(project.clips) > len(self.project.clips):
+            clip = project.clips[-1]
+            action = "插入定格" if project.freeze_frames != self.project.freeze_frames else "添加标注"
+            self._changed(project)
+            # 筛选可能隐藏新行，保留战术编辑归属，避免连续落笔反复建段。
+            self._hidden_tactics_clip = clip
+            self.clips.populate(project, clip.clip_id)
+            message = f"已自动创建手选片段 #{clip.clip_id} 并{action}"
+            if self.clips.selected is None:
+                message += "，当前筛选条件下不可见，请点击清除筛选查看"
+            self._tactics_message(message)
+        elif (self.project.freeze_frames != project.freeze_frames
+              or len(self.project.annotations) != len(project.annotations)):
+            self._metadata(project)
+        else:
+            # 拖动透明度等操作不改变列表统计，避免逐帧重建整张片段表。
+            self._changed(project)
+        self._preheat.start()
 
     def set_windows(self, windows: dict[int, EventType]) -> None:
         """时间窗独立于项目编辑版本，变更不触碰项目或已有片段。"""
@@ -323,6 +452,10 @@ class MainWindow(QMainWindow):
             return
         self._changed(project)
         self.clips.populate(project, project.clips[-1].clip_id)
+        if self.clips.selected is None:
+            self.statusBar().showMessage(
+                f"已记录{EVENT_TYPES[category].name}，当前筛选条件下不可见。点击“清除筛选”查看")
+            return
         self.statusBar().showMessage("已标记  ·  按 P 预览，按 A 加入集锦，按 Ctrl+S 保存")
 
     def _edit(self, category: int, note: str) -> None:
@@ -346,16 +479,19 @@ class MainWindow(QMainWindow):
             self.player.selector.display(self.player.asset_id)
             self.files.error("该素材不可用。请使用“项目 → 重新关联素材”。")
 
-    def _locate(self) -> None:
+    def _locate(self, load: bool = False, *, at_ms: int | None = None) -> None:
         clip = self.clips.selected
+        if clip is None and at_ms is not None:
+            clip = self._hidden_tactics_clip
         if clip is None:
             return
         asset = self._assets.get(clip.asset_id)
         if asset is None:
             self.files.error("该片段原片不可用，请使用“项目 → 重新关联素材”。")
             return
-        self.player.locate(asset, clip.start_ms)
-        self.editor.load(clip)
+        self.player.locate(asset, clip.start_ms if at_ms is None else at_ms)
+        if load:
+            self.editor.load(clip)
 
     def _point(self, start: bool) -> None:
         self.editor.set_point(start, self.player.position_ms)
@@ -378,6 +514,8 @@ class MainWindow(QMainWindow):
         self._changed(project)
         self.clips.populate(project, clip.clip_id)
         self.playlist.describe(project)
+        if trim:
+            self._preheat.start()
         self.statusBar().showMessage("已更新片段边界" if trim else "已新建手选片段")
 
     def _delete(self) -> None:
@@ -386,6 +524,7 @@ class MainWindow(QMainWindow):
 
     def deleted(self, project: Project) -> None:
         """提交确认后的删除，清空不再对应选中段的暂存值。"""
+        self.tactics.reset()
         self._changed(project)
         self.editor.clear()
         self.playlist.populate(project)
@@ -420,9 +559,88 @@ class MainWindow(QMainWindow):
         clip = self.clips.selected
         if clip is None or clip.asset_id not in self._assets:
             raise ValueError("请选择有可用原片的片段")
-        return single_plan(clip, self._assets[clip.asset_id])
+        return single_plan(clip, self._assets[clip.asset_id], self.project)
+
+    def _cancel_precise(self) -> None:
+        self._preheat.stop()
+        if self._pending_plan is not None:
+            self._request += 1
+            self._cache.cancel()
+            self._pending_plan = None
+            if self._autoplay:
+                self._autoplay = False
+                self.player.precise_button.setText("精确预览")
+                self.statusBar().showMessage("已取消精确预览", 2500)
+
+    def _warm_preview(self) -> None:
+        player = self.player
+        if (self.closed or self.files.job or self._export or player.previewing
+                or not player.ready or player.playing or not self.clips.selected
+                or self.clips.selected.asset_id != player.asset_id):
+            return
+        if (player.canvas.dragging or player.canvas.editing_text or player.timeline.dragging
+                or self.tactics.styles.opacity.isSliderDown()):
+            self._preheat.start()
+            return
+        plan = self._plan(False)
+        if plan.segments[0].freeze_frames:
+            self._request_preview(plan)
+
+    def _precise(self) -> None:
+        if self._autoplay:
+            self._cancel_precise()
+            return
+        self._preheat.stop()
+        self.player.pause()
+        plan = self._plan(False)
+        # 已在预热同一快照时，沿用当前任务和请求号。
+        if self._pending_plan != plan:
+            self._request_preview(plan)
+        self._autoplay = True
+        self.player.precise_button.setText("取消生成")
+        self.statusBar().showMessage("正在生成精确预览，完成后自动播放。按 Esc 取消")
+
+    def _request_preview(self, plan: ReviewPlan) -> None:
+        self._request += 1
+        version, request = self._version, self._request
+        self._pending_plan = plan
+        job = self._cache.request(plan, version)
+        job.add_done_callback(lambda result: self._cache_done.emit(version, request, result))
+
+    def _preview_ready(self, version: int, request: int, job: Future[Asset]) -> None:
+        if self.closed or version != self._version or request != self._request:
+            return
+        self._pending_plan = None
+        play, self._autoplay = self._autoplay, False
+        self.player.precise_button.setText("精确预览")
+        try:
+            movie = job.result()
+        except Exception as exc:
+            if play:
+                self._fallback(str(exc))
+            else:
+                self.statusBar().showMessage(f"预热失败，可点精确预览重试。{exc}")
+            return
+        if play:
+            self.statusBar().showMessage("精确预览 · 可暂停逐帧复核，按 Esc 返回原片", 5000)
+            self.player.play_precise(movie)
+
+    def _fallback(self, reason: str) -> None:
+        self._preview()
+        self._fallback_reason = reason
+        self._tactics_message("")
+
+    def _tactics_message(self, message: str) -> None:
+        # 画布重绘可能再次报告同一标注错误，保留本次回退的原因和播放模式。
+        if self._fallback_reason:
+            detail = self._fallback_reason
+            if message and message not in detail:
+                detail += f"  {message}"
+            message = f"精确预览失败，已切回即时混合预览。{detail}"
+        self.statusBar().showMessage(message)
 
     def _preview(self, collection: bool = False) -> None:
+        self._cancel_precise()
         try:
             plan = self._plan(collection)
         except MissingAsset as exc:
@@ -494,7 +712,13 @@ class MainWindow(QMainWindow):
 
     def switch(self, path: str, project: Project, assets: dict[int, Asset]) -> None:
         """清空旧项目的播放会话、筛选与编辑状态，切换至校验过的快照。"""
+        self._version += 1
+        self._cancel_precise()
         self.player.clear()
+        self._cache.clear()
+        self.tactics.reset()
+        self._hidden_tactics_clip = None
+        self.tabs.setCurrentIndex(0)
         self.project_path, self.project, self._assets = path, project, assets
         self.dirty = False
         self._event_id = None
@@ -503,7 +727,7 @@ class MainWindow(QMainWindow):
         self.clips.loop.setChecked(False)
         with QSignalBlocker(self.clips):
             self.clips.reset_filters()
-        self.clips.populate(project)
+        self.clips.populate(project, project.clips[0].clip_id if project.clips else None)
         self.playlist.populate(project, 0)
         self.player.selector.populate(project)
         self.statusBar().showMessage("项目已打开" if path else "新建项目  ·  Ctrl+I 打开录像")
@@ -537,12 +761,15 @@ class MainWindow(QMainWindow):
         """停止发起任务并释放播放输出，可多次调用。"""
         if not self.closed:
             self.closed = True
+            self._cancel_precise()
             self.player.shutdown()
+            self._cache.shutdown()
             if self._export:
                 self._export.shutdown()
 
     def wait_for_shutdown(self) -> None:
         """仅在应用事件循环结束后回收意外退出时仍活跃的工作。"""
+        self._cache.wait_for_shutdown()
         if self.files.job:
             self.files.job.wait()
         if self._export:

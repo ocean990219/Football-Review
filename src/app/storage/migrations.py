@@ -1,24 +1,28 @@
-"""按已知版本升级文件库。V0.1 尚无已发布的更早版本。"""
+"""按已知版本升级文件库。先核验旧结构，在线备份后才允许增量写入。"""
 
 from collections.abc import Callable, Mapping
 from contextlib import closing
 from pathlib import Path
+import hashlib
 import sqlite3
 import tempfile
+import sys
 
 
-CURRENT_VERSION = 1
+CURRENT_VERSION = 2
 Migration = Callable[[sqlite3.Connection], object]
-STEPS: dict[int, Migration] = {}
+RESOURCE_ROOT = (Path(sys._MEIPASS) if hasattr(sys, "_MEIPASS")
+                 else Path(__file__).resolve().parents[3])
+SCHEMA = RESOURCE_ROOT / "docs" / "03_SCHEMA.sql"
 
 
 class ProjectError(RuntimeError):
     """项目文件或快照不符合约定，操作未完成。"""
 
 
-def _definitions(script: str) -> set[str]:
+def _definitions(script: str) -> list[str]:
     # 只读取建表、触发器和索引定义作比较。触发器体内也有分号。
-    definitions = set()
+    definitions = []
     statement = ""
     for line in script.splitlines():
         if not line.strip() or line.lstrip().startswith("--"):
@@ -27,7 +31,7 @@ def _definitions(script: str) -> set[str]:
         if sqlite3.complete_statement(statement):
             sql = statement.strip().removesuffix(";")
             if sql.startswith("CREATE "):
-                definitions.add(" ".join(sql.split()))
+                definitions.append(sql)
             statement = ""
     return definitions
 
@@ -40,12 +44,16 @@ def check_integrity(db: sqlite3.Connection) -> None:
         raise ProjectError("项目存在无效关联，请使用完好的项目文件")
 
 
-def _check_schema(db: sqlite3.Connection, script: str) -> None:
+def _stored(db: sqlite3.Connection) -> set[str]:
     objects = db.execute(
         "SELECT sql FROM sqlite_schema "
         "WHERE sql IS NOT NULL AND name NOT GLOB 'sqlite_*'"
     )
-    if {" ".join(sql.split()) for sql, in objects} != _definitions(script):
+    return {" ".join(sql.split()) for sql, in objects}
+
+
+def _check_schema(db: sqlite3.Connection, script: str) -> None:
+    if _stored(db) != {" ".join(sql.split()) for sql in _definitions(script)}:
         raise ProjectError("项目结构未知，请选用兼容的项目文件")
 
 
@@ -134,4 +142,23 @@ def prepare(
         _check_schema(db, script)
 
 
-LEGACY_CHECKS: dict[int, Callable[[sqlite3.Connection], None]] = {}
+# V0.1 发布版 6 表、全部显式索引及触发器，按空白规范化后排序的 DDL 指纹。
+_V1_DDL = "8b8c6c264b7ba106317478b7c2c66ed9e66e336384f5dec83007d353b24b46c0"
+
+
+def _check_v1(db: sqlite3.Connection) -> None:
+    ddl = "\n".join(sorted(_stored(db))).encode("utf-8")
+    if hashlib.sha256(ddl).hexdigest() != _V1_DDL:
+        raise ProjectError("旧项目结构未知，请选用完整的 V0.1 项目文件")
+    check_integrity(db)
+
+
+def _upgrade_v1(db: sqlite3.Connection) -> None:
+    # 只执行新增对象，executescript 会隐式提交，不能在迁移事务内使用。
+    script = SCHEMA.read_text(encoding="utf-8")
+    for sql in _definitions(script[script.index("CREATE TABLE freeze_frames"):]):
+        db.execute(sql)
+
+
+LEGACY_CHECKS: dict[int, Callable[[sqlite3.Connection], None]] = {1: _check_v1}
+STEPS: dict[int, Migration] = {1: _upgrade_v1}

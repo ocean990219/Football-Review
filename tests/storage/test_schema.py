@@ -31,7 +31,7 @@ def test_create_once_and_reopen(media_tmp, monkeypatch):
     path = media_tmp / "比赛 资料.fproj"
     for attempt in range(2):
         with closing(connect(path, initialize=True)) as db:
-            assert db.execute("PRAGMA user_version").fetchone() == (1,)
+            assert db.execute("PRAGMA user_version").fetchone() == (2,)
             assert db.execute("PRAGMA foreign_keys").fetchone() == (1,)
             assert db.execute("PRAGMA journal_mode").fetchone() == ("wal",)
             assert db.execute("PRAGMA synchronous").fetchone() == (2,)
@@ -40,7 +40,7 @@ def test_create_once_and_reopen(media_tmp, monkeypatch):
             )
             assert {name for name, in tables} == {
                 "assets", "events", "event_players", "clips", "playlist_items",
-                "app_settings",
+                "app_settings", "freeze_frames", "annotations",
             }
             if not attempt:
                 db.execute("INSERT INTO app_settings VALUES(6,12000,5000)")
@@ -91,7 +91,7 @@ def test_constraints(media_tmp, project, table, values, operation):
             db.execute(sql, values)
 
 
-@pytest.mark.parametrize("version", [0, 1, 99])
+@pytest.mark.parametrize("version", [0, 1, 2, 99])
 def test_unknown_database_untouched(media_tmp, version):
     path = media_tmp / "未知.fproj"
     with closing(sqlite3.connect(path)) as db:
@@ -200,7 +200,7 @@ def test_replaced_or_upgraded_project_refused(media_tmp, project):
     store = ProjectStore(str(media_tmp / "settings.sqlite"))
     store.save_new(str(path), project)
     with closing(connect(path)) as db:
-        db.execute("PRAGMA user_version=2")
+        db.execute("PRAGMA user_version=3")
     before = path.read_bytes()
     with pytest.raises(ProjectError):
         store.save(str(path), project)

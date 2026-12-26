@@ -2,14 +2,10 @@
 
 from pathlib import Path
 import sqlite3
-import sys
 
-from .migrations import ProjectError, check_integrity, prepare
+from .migrations import SCHEMA, ProjectError, prepare
 
 
-RESOURCE_ROOT = (Path(sys._MEIPASS) if hasattr(sys, "_MEIPASS")
-                 else Path(__file__).resolve().parents[3])
-SCHEMA = RESOURCE_ROOT / "docs" / "03_SCHEMA.sql"
 SIDECARS = ("-wal", "-shm", "-journal")
 
 

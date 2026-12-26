@@ -159,6 +159,10 @@ class MpvBackend(CalibratedBackend):
             self._origin_us = value * 1000
         self._display(value - self._origin_us // 1000)
 
+    def set_muted(self, muted: bool) -> None:
+        """仅控制本次播放会话的静音。"""
+        self._player.mute = muted
+
     def _set_rate(self, num: int, den: int) -> None:
         self._player.speed = num / den
 

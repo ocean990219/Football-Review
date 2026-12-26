@@ -282,6 +282,8 @@ class ProjectActions(QObject):
             f"第 {item.position + 1} 项" for item in project.playlist_items
             if item.clip_id == clip.clip_id
         )
+        freezes = sum(f.clip_id == clip.clip_id for f in project.freeze_frames)
+        layers = sum(a.clip_id == clip.clip_id for a in project.annotations)
         title = "删除手选片段"
         if clip.event_id is not None:
             count = sum(p.event_id == clip.event_id for p in project.event_players)
@@ -290,6 +292,7 @@ class ProjectActions(QObject):
             QMessageBox.Icon.Warning, "确认删除",
             f"{title}？\n片段 {clip.clip_id}  "
             f"[{format_time(clip.start_ms)}, {format_time(clip.end_ms)})\n"
+            f"同时删除 {freezes} 个定格与 {layers} 条标注。\n"
             f"同时移除集锦引用   {refs or '未入选'}",
             parent=self.window,
         )

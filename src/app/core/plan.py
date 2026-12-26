@@ -17,15 +17,16 @@ class MissingAsset(ValueError):
         )
 
 
-def _segment(clip: Clip, asset: Asset) -> ClipSegment:
+def _segment(clip: Clip, asset: Asset, project: Project) -> ClipSegment:
     if clip.asset_id != asset.asset_id:
         raise ValueError("片段不属于当前素材，请检查原片")
-    return ClipSegment(clip.clip_id, asset, clip.start_ms, clip.end_ms)
+    return ClipSegment(clip.clip_id, asset, clip.start_ms, clip.end_ms,
+                       project.freeze_frames, project.annotations)
 
 
-def single_plan(clip: Clip, asset: Asset) -> ReviewPlan:
+def single_plan(clip: Clip, asset: Asset, project: Project = Project()) -> ReviewPlan:
     """素材不匹配、片段越界或区间无效时抛 ValueError。"""
-    return ReviewPlan((_segment(clip, asset),))
+    return ReviewPlan((_segment(clip, asset, project),))
 
 
 def playlist_plan(project: Project, assets: Mapping[int, Asset]) -> ReviewPlan:
@@ -43,5 +44,5 @@ def playlist_plan(project: Project, assets: Mapping[int, Asset]) -> ReviewPlan:
         if (asset is None
                 or AssetRecord.from_asset(asset, record.created_at_ms) != record):
             raise MissingAsset(ReviewPlan(tuple(segments)), clip, record.path)
-        segments.append(_segment(clip, asset))
+        segments.append(_segment(clip, asset, project))
     return ReviewPlan(tuple(segments))

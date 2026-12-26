@@ -32,7 +32,7 @@ def _intact(saved):
     with closing(connect(path)) as db:
         assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
         assert not db.execute("PRAGMA foreign_key_check").fetchall()
-        assert db.execute("PRAGMA user_version").fetchone() == (1,)
+        assert db.execute("PRAGMA user_version").fetchone() == (2,)
 
 
 def test_abrupt_exit_and_locked_writer(saved):
@@ -65,18 +65,18 @@ def test_migration_failure_rolls_back_every_step(saved, failure):
     path, _, _ = saved
 
     def second(db):
-        assert db.execute("PRAGMA user_version").fetchone() == (2,)
+        assert db.execute("PRAGMA user_version").fetchone() == (3,)
         if failure == "ddl":
             db.execute("DROP TABLE missing")
         db.execute("PRAGMA defer_foreign_keys=ON")
         db.execute("INSERT INTO playlist_items VALUES (0, 999)")
 
-    steps = {1: lambda db: db.execute("DELETE FROM clips"), 2: second}
+    steps = {2: lambda db: db.execute("DELETE FROM clips"), 3: second}
     if failure == "missing":
-        del steps[2]
+        del steps[3]
     with closing(connect(path)) as db:
         with pytest.raises((ProjectError, sqlite3.Error)):
-            migrate(db, path, 3, steps)
+            migrate(db, path, 4, steps)
         assert not db.in_transaction
     _intact(saved)
 
@@ -85,11 +85,11 @@ def test_online_backup_includes_wal_and_steps_are_atomic(saved):
     path, store, snapshot = saved
     with closing(connect(path)) as db:
         db.execute("INSERT INTO clips VALUES (2,1,NULL,0,500,3)")
-        backup = migrate(db, path, 3, {
-            1: lambda conn: conn.execute("CREATE TABLE future (id INTEGER)"),
-            2: lambda conn: conn.execute("INSERT INTO future VALUES (42)"),
+        backup = migrate(db, path, 4, {
+            2: lambda conn: conn.execute("CREATE TABLE future (id INTEGER)"),
+            3: lambda conn: conn.execute("INSERT INTO future VALUES (42)"),
         })
-        assert db.execute("PRAGMA user_version").fetchone() == (3,)
+        assert db.execute("PRAGMA user_version").fetchone() == (4,)
         assert db.execute("SELECT * FROM future").fetchall() == [(42,)]
     with closing(connect(backup)) as db:
         assert db.execute("SELECT count(*) FROM clips").fetchone() == (2,)

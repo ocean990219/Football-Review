@@ -3,6 +3,7 @@
 from dataclasses import replace
 
 from .models import Clip, Event, Project
+from .annotations import remove_clip_layers
 from .playlist import exclude_clips
 
 
@@ -53,6 +54,6 @@ def delete_manual_clip(project: Project, clip_id: int) -> Project:
     if clip.event_id is not None:
         raise ValueError("自动片段请通过删除来源事件移除")
     return replace(
-        exclude_clips(project, {clip_id}),
+        remove_clip_layers(exclude_clips(project, {clip_id}), {clip_id}),
         clips=tuple(c for c in project.clips if c is not clip),
     )

@@ -3,10 +3,11 @@
 from concurrent.futures import Future, ThreadPoolExecutor
 import os
 
-from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal, Slot
+from PySide6.QtCore import QObject, QRect, Qt, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QImage, QPainter
 from PySide6.QtWidgets import QStackedWidget, QWidget
 
+from app.core.geometry import compute_content_rect
 from app.core.models import Asset, BackendInfo, EventKind, MediaError, PlayerEvent
 from app.core.ports import PlayerListener
 from .frames import FFmpegFrameStepper
@@ -22,7 +23,8 @@ class _Surface(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
         self._sink = QVideoSink(self)
         self._options = QVideoFrame.PaintOptions()
-        self._options.aspectRatioMode = Qt.AspectRatioMode.KeepAspectRatio
+        self._options.aspectRatioMode = Qt.AspectRatioMode.IgnoreAspectRatio
+        self.info = None
 
     def videoSink(self):
         return self._sink
@@ -41,10 +43,12 @@ class _Surface(QWidget):
     def paintEvent(self, event) -> None:
         with QPainter(self) as painter:
             frame = self._sink.videoFrame()
-            if frame.isValid():
-                frame.paint(painter, self.rect(), self._options)
-            else:
-                painter.fillRect(self.rect(), Qt.GlobalColor.black)
+            painter.fillRect(self.rect(), Qt.GlobalColor.black)
+            info = self.info
+            if frame.isValid() and info and min(self.width(), self.height()) >= 2:
+                r = compute_content_rect(info.width, info.height, self.width(), self.height(),
+                                         info.sar_num, info.sar_den, info.rotation)
+                frame.paint(painter, QRect(r.x, r.y, r.width, r.height), self._options)
 
 
 def _decode(asset: Asset, target_ms: int, direction: int) -> tuple[int, QImage]:
@@ -147,6 +151,7 @@ class CalibratedBackend(QObject):
         previous, self._asset = self._asset, asset
         self._native_request = self._request_id
         self._origin_us = 0
+        self._surface.info = asset.info
         self._surface.still(QImage(), 0)
         self._notify("loading")
         try:
@@ -389,6 +394,10 @@ class QtBackend(CalibratedBackend):
         start_ms = (frame.startTime() - self._origin_us) // 1000
         end_ms = (frame.endTime() - self._origin_us + 999) // 1000
         self._display(start_ms, frame, end_ms)
+
+    def set_muted(self, muted: bool) -> None:
+        """定格静音仅影响本播放器。"""
+        self._audio.setMuted(muted)
 
     def _set_rate(self, num: int, den: int) -> None:
         self._player.setPlaybackRate(num / den)

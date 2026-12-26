@@ -6,6 +6,8 @@ from PySide6.QtWidgets import (
     QPushButton, QVBoxLayout, QWidget,
 )
 
+from app.core.annotations import clip_composed_duration_ms
+from .clip_list import player_labels
 from app.core.events import EVENT_TYPES
 from app.core.models import Project
 from app.core.timebase import format_time
@@ -89,14 +91,21 @@ class PlaylistView(QWidget):
             clip = clips[ref.clip_id]
             event = events.get(clip.event_id)
             name = EVENT_TYPES[event.event_type].name if event else "手选"
-            total_ms += clip.duration_ms
+            duration_ms = clip_composed_duration_ms(project, clip)
+            total_ms += duration_ms
+            players, full = player_labels(project, event)
+            team = event.team if event else ""
+            times = format_time(duration_ms)
+            if duration_ms != clip.duration_ms:
+                times = (f"{format_time(clip.duration_ms)} + "
+                         f"{format_time(duration_ms - clip.duration_ms)} = {times}")
             item = self.list.item(ref.position)
             label = labels[clip.asset_id]
             item.setText(
-                f"{ref.position + 1}   {name}   {format_time(clip.duration_ms)}   {label}"
+                f"{ref.position + 1}   {name}   {team}   {players}   {label}\n{times}"
             )
             item.setToolTip(
-                f"{label}\n{format_time(clip.start_ms)} – {format_time(clip.end_ms)}"
+                f"{team}  {full}\n{label}\n{format_time(clip.start_ms)} – {format_time(clip.end_ms)}"
             )
         self.title.setText(f"集锦   {self.list.count()}   ·   {format_time(total_ms)}")
         self._buttons(self.list.currentRow())

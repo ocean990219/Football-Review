@@ -11,9 +11,10 @@ import sqlite3
 import tempfile
 
 from app.core.models import (
-    AssetRecord, Clip, Event, EventPlayer, PlaylistItem, Project,
+    Annotation, AssetRecord, Clip, Event, EventPlayer, FreezeFrame, PlaylistItem, Project,
 )
-from .database import SIDECARS, ProjectError, check_integrity, connect
+from .database import SIDECARS, ProjectError, connect
+from .migrations import check_integrity
 from .settings import default_path
 
 
@@ -50,6 +51,15 @@ def _read(db: sqlite3.Connection) -> Project:
             ),
             clips=tuple(
                 Clip(*row) for row in db.execute("SELECT * FROM clips ORDER BY id")
+            ),
+            freeze_frames=tuple(
+                FreezeFrame(*row[:4], bool(row[4]), row[5])
+                for row in db.execute("SELECT * FROM freeze_frames ORDER BY id")
+            ),
+            annotations=tuple(
+                Annotation(*row[:7], bool(row[7]), bool(row[8]),
+                           json.loads(row[9]), json.loads(row[10]), row[11])
+                for row in db.execute("SELECT * FROM annotations ORDER BY id")
             ),
             playlist_items=tuple(
                 PlaylistItem(*row) for row in db.execute(
@@ -113,6 +123,8 @@ def _write(db: sqlite3.Connection, project: Project) -> None:
     try:
         _append_assets(db, project)
         # 先撤销旧次序和关联，避免交换位置或号码时暂时违反唯一约束。
+        db.execute("DELETE FROM annotations")
+        db.execute("DELETE FROM freeze_frames")
         db.execute("DELETE FROM playlist_items")
         db.execute("DELETE FROM clips")
         db.execute("DELETE FROM event_players")
@@ -127,6 +139,18 @@ def _write(db: sqlite3.Connection, project: Project) -> None:
         db.executemany(
             "INSERT INTO playlist_items(position, clip_id) VALUES (?,?)",
             ((i, item.clip_id) for i, item in enumerate(project.playlist_items)),
+        )
+        db.executemany(
+            "INSERT INTO freeze_frames VALUES (?,?,?,?,?,?)",
+            map(astuple, project.freeze_frames),
+        )
+        db.executemany(
+            "INSERT INTO annotations VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            ((a.annotation_id, a.clip_id, a.freeze_id, a.show_start_ms, a.show_end_ms,
+              a.shape_type, a.z_index, a.visible, a.locked,
+              json.dumps(a.geometry, ensure_ascii=False, allow_nan=False),
+              json.dumps(a.style, ensure_ascii=False, allow_nan=False), a.created_at_ms)
+             for a in project.annotations),
         )
         db.commit()
     except BaseException:

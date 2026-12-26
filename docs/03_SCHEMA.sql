@@ -1,7 +1,7 @@
--- 足球复盘软件 V0.1 | SQLite schema 1 | UTF-8
+-- 足球复盘软件 V0.2 | SQLite schema 2 | UTF-8
 -- 仅在空的本地文件库、事务外执行一次，执行器遇错须立即停止并回滚。
 -- 每个新连接都须先启用并核验 foreign_keys，核验文件库 journal_mode 返回 wal。
--- user_version=0 且无用户表才初始化。版本 1 直接打开，未来按 N -> N+1 逐级迁移。
+-- user_version=0 且无用户表才初始化。版本 2 直接打开，未来按 N -> N+1 逐级迁移。
 -- 迁移先做 SQLite 在线备份，DDL、数据变更与升版同事务提交。拒写未知或更高版本。
 -- 所有 *_ms 均为 INTEGER。媒体位置相对各自素材起点，created_at_ms 为 UTC Unix 毫秒。
 PRAGMA foreign_keys = ON;
@@ -126,5 +126,52 @@ CREATE TABLE app_settings (
     after_ms        INTEGER NOT NULL CHECK (after_ms BETWEEN 1000 AND 60000 AND after_ms % 1000 = 0)
 ) STRICT, WITHOUT ROWID;
 
-PRAGMA user_version = 1;
+-- v2 增量。入出点微调只改变生效范围，不影响这里的原片时刻。
+CREATE TABLE freeze_frames (
+    id              INTEGER PRIMARY KEY,
+    clip_id         INTEGER NOT NULL REFERENCES clips(id) ON DELETE CASCADE,
+    at_ms           INTEGER NOT NULL CHECK (at_ms >= 0),
+    duration_ms     INTEGER NOT NULL CHECK (
+        duration_ms BETWEEN 500 AND 30000 AND duration_ms % 100 = 0
+    ),
+    enabled         INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+    created_at_ms   INTEGER NOT NULL CHECK (created_at_ms >= 0),
+    UNIQUE (clip_id, at_ms),
+    UNIQUE (id, clip_id)
+) STRICT;
+
+CREATE INDEX freezes_by_state ON freeze_frames(clip_id, enabled, at_ms);
+
+CREATE TABLE annotations (
+    id              INTEGER PRIMARY KEY,
+    clip_id         INTEGER NOT NULL REFERENCES clips(id) ON DELETE CASCADE,
+    freeze_id       INTEGER,
+    show_start_ms   INTEGER,
+    show_end_ms     INTEGER,
+    shape_type      TEXT NOT NULL CHECK (
+        shape_type IN ('path', 'ellipse', 'rect', 'polygon', 'magnifier', 'text')
+    ),
+    z_index         INTEGER NOT NULL,
+    visible         INTEGER NOT NULL CHECK (visible IN (0, 1)),
+    locked          INTEGER NOT NULL CHECK (locked IN (0, 1)),
+    geometry_json   TEXT NOT NULL CHECK (
+        CASE WHEN json_valid(geometry_json) THEN json_type(geometry_json) = 'object' ELSE 0 END
+    ),
+    style_json      TEXT NOT NULL CHECK (
+        CASE WHEN json_valid(style_json) THEN json_type(style_json) = 'object' ELSE 0 END
+    ),
+    created_at_ms   INTEGER NOT NULL CHECK (created_at_ms >= 0),
+    CHECK (
+        (freeze_id IS NOT NULL AND show_start_ms IS NULL AND show_end_ms IS NULL)
+        OR (freeze_id IS NULL AND show_start_ms IS NOT NULL AND show_end_ms IS NOT NULL
+            AND show_start_ms >= 0 AND show_end_ms > show_start_ms)
+    ),
+    FOREIGN KEY (freeze_id, clip_id) REFERENCES freeze_frames(id, clip_id) ON DELETE CASCADE
+) STRICT;
+
+CREATE INDEX annotations_by_layer ON annotations(clip_id, freeze_id, z_index, id);
+CREATE INDEX annotations_by_time ON annotations(clip_id, show_start_ms, show_end_ms)
+    WHERE freeze_id IS NULL;
+
+PRAGMA user_version = 2;
 COMMIT;

@@ -115,7 +115,8 @@ def probe(path: str | Path) -> MediaProbeInfo:
         data = ffprobe_json(
             source, "-show_entries",
             "stream=codec_type,width,height,time_base,start_pts,duration_ts,"
-            "avg_frame_rate,r_frame_rate:"
+            "avg_frame_rate,r_frame_rate,sample_aspect_ratio:"
+            "stream_side_data=rotation:stream_tags=rotate:"
             "stream_disposition=attached_pic,timed_thumbnails:"
             "format=duration",
         )
@@ -143,7 +144,14 @@ def probe(path: str | Path) -> MediaProbeInfo:
             or before.st_mtime_ns != after.st_mtime_ns
         ):
             raise ValueError("文件在探测期间发生变化")
+        ratio = video.get("sample_aspect_ratio", "1:1")
+        sar = Fraction(ratio.replace(":", "/")) if ratio not in ("N/A", "0:1", "0:0") else Fraction(1)
+        rotation = next((item["rotation"] for item in video.get("side_data_list", ())
+                         if "rotation" in item), video.get("tags", {}).get("rotate", 0))
+        if int(rotation) % 90:
+            raise ValueError("当前仅支持直角旋转的视频")
         return MediaProbeInfo(
+            sar_num=sar.numerator, sar_den=sar.denominator, rotation=int(rotation) % 360,
             duration_ms=duration_ms,
             width=video["width"], height=video["height"],
             fps_num=fps.numerator, fps_den=fps.denominator,

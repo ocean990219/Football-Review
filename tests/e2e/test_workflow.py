@@ -165,7 +165,7 @@ def test_two_halves_review(samples, media_tmp):
         library.player.setText("11")
         library.category.setCurrentIndex(library.category.findData(1))
         assert library.table.rowCount() == 2
-        assert [library.table.item(i, 1).text() for i in range(2)] == [
+        assert [library.table.item(i, 3).text() for i in range(2)] == [
             samples["A"].name, samples["B"].name,
         ]
         QTest.mouseClick(library.clear_button, LEFT)

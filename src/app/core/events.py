@@ -7,6 +7,7 @@ from types import MappingProxyType
 from .clips import default_clip
 from .models import Event, Project
 from .players import PlayerConflict
+from .annotations import remove_clip_layers
 from .playlist import exclude_clips
 
 
@@ -100,7 +101,7 @@ def delete_event(project: Project, event_id: int) -> Project:
     event = project.event(event_id)
     clip_ids = {c.clip_id for c in project.clips if c.event_id == event_id}
     return replace(
-        exclude_clips(project, clip_ids),
+        remove_clip_layers(exclude_clips(project, clip_ids), clip_ids),
         events=tuple(e for e in project.events if e is not event),
         event_players=tuple(p for p in project.event_players if p.event_id != event_id),
         clips=tuple(c for c in project.clips if c.clip_id not in clip_ids),

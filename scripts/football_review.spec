@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""Windows onedir. Use build_windows.ps1 to resolve the two standalone Gyan tools."""
+"""Windows onedir. Use build_windows.ps1 to resolve the Gyan tools and label font."""
 
 from importlib.metadata import distribution
 import os
@@ -14,6 +14,7 @@ root = scripts.parent
 qt = Path(PySide6.__file__).parent
 ffmpeg = Path(os.environ["FR_FFMPEG"])
 ffprobe = Path(os.environ["FR_FFPROBE"])
+font = Path(os.environ["FR_FONT"])
 
 
 def license_file(package, filename):
@@ -30,6 +31,8 @@ data = [
     (str(root / "docs/03_SCHEMA.sql"), "docs"),
     (str(scripts / "THIRD_PARTY_NOTICES.txt"), "."),
     (str(scripts / "LGPL-3.0.txt"), "licenses"),
+    (str(font), "fonts"),
+    (str(scripts / "OFL-1.1.txt"), "licenses/fonts"),
     (str(python_license), "licenses/python"),
     (license_file("pyinstaller", "COPYING.txt"), "licenses/pyinstaller"),
     (license_file("python-mpv", "LICENSE.GPL"), "licenses/python-mpv"),

@@ -7,6 +7,7 @@ from dataclasses import replace
 from pathlib import Path
 from queue import Empty, SimpleQueue
 import subprocess
+from uuid import uuid4
 
 from app.core.models import (
     Asset,
@@ -16,9 +17,13 @@ from app.core.models import (
     MediaError,
     ReviewPlan,
 )
-from app.media.concat import build_command, check_picture, has_audio, output_counts
+from app.media.concat import (
+    Renderer, build_command, check_picture, has_audio, normalize_command,
+    output_counts, prepare_segments,
+)
 from app.media.probe import ffprobe_json, probe, run_tool
 from app.media.publish import Publication, identity, inspect_target
+from app.rendering import GROUND_SHAPES
 
 
 def _preflight(
@@ -29,8 +34,15 @@ def _preflight(
     ).splitlines()
     available = {line.split()[1] for line in encoders if len(line.split()) > 1}
     needed = {b"libx264", b"aac"} if has_audio(plan) else {b"libx264"}
+    if any(clip.freeze_frames for clip in plan.segments):
+        needed.update((b"ffv1", b"png"))
+        if has_audio(plan):
+            needed.add(b"pcm_f32le")
+    elif any(a.shape_type in GROUND_SHAPES for c in plan.segments for a in c.annotations):
+        needed.add(b"png")
     if not needed <= available:
-        raise MediaError("请检查 FFmpeg 是否支持所需的 libx264 和 AAC 编码器")
+        missing = ", ".join(codec.decode() for codec in sorted(needed - available))
+        raise MediaError(f"FFmpeg 缺少编码器 {missing}，请检查安装版本")
     identities = {}
     for number, clip in enumerate(plan.segments, 1):
         _check_cancelled(cancelled)
@@ -113,13 +125,14 @@ def _encode(
 def _verify(path: Path, count: int, plan: ReviewPlan) -> None:
     if not path.stat().st_size:
         raise MediaError("验片失败，成片为空，请检查编码器后重试")
-    streams = ffprobe_json(path, "-show_streams")["streams"]
+    streams = ffprobe_json(path, "-count_frames", "-show_streams")["streams"]
     video, *rest = streams
     n, d = map(int, video["time_base"].split("/"))
     if not (
         video["codec_name"] == "h264" and video["pix_fmt"] == "yuv420p"
         and (video["width"], video["height"]) == (1920, 1080)
         and video["avg_frame_rate"] == "30/1" and int(video["nb_frames"]) == count
+        and int(video["nb_read_frames"]) == count
         and int(video["duration_ts"]) * n * 30 == count * d
     ):
         raise MediaError("验片失败，画面规格或时长异常，请检查片段区间后重试")
@@ -131,14 +144,19 @@ def _verify(path: Path, count: int, plan: ReviewPlan) -> None:
         if not (
             audio["codec_name"] == "aac" and audio["sample_rate"] == "48000"
             and audio["channels"] == 2
-            and abs(int(audio["duration_ts"]) * n * 1000 - plan.duration_ms * d)
-            <= 22 * d  # AAC 尾包最多多出一个 1024 样本帧。
+            and abs(int(audio["duration_ts"]) * n * 30000 - count * 1000 * d)
+            <= 22 * 30 * d  # AAC 尾包最多多出一个 1024 样本帧。
         ):
             raise MediaError("验片失败，音频规格或时长异常，请检查原声后重试")
 
 
 class FFmpegExporter:
     """同步执行计划导出，进度 0 至 100，发布成功才报告 100。"""
+
+    def __init__(self, renderer: Renderer | None = None) -> None:
+        if renderer is None:
+            from app.rendering import renderer
+        self._renderer = renderer
 
     def inspect_target(self, options: ExportOptions) -> tuple[int, ...] | None:
         """拒绝受保护或非法目标，抛出 MediaError。已有普通文件返回待确认身份。"""
@@ -163,8 +181,33 @@ class FFmpegExporter:
             identities = _preflight(plan, cancelled)
             _check_cancelled(cancelled)
             with publication.encoding(cancelled) as path:
-                args, graph = build_command(plan, counts, path)
-                _encode(args, graph, plan.duration_ms, progress, cancelled)
+                # 继承目标目录 ACL。Windows 受限进程不能读回 0700 临时目录。
+                work = path.parent / f".football-{uuid4().hex}"
+                work.mkdir()
+                try:
+                    segments = prepare_segments(plan, work)
+                    total = sum(c.source_duration_ms for c, item in
+                                zip(plan.segments, segments) if item.captures)
+                    done = 0
+                    for clip, item in zip(plan.segments, segments):
+                        if item.captures:
+                            _check_cancelled(cancelled)
+                            args, graph = normalize_command(clip, item, has_audio(plan))
+                            duration = clip.source_duration_ms
+
+                            def advance(value: int) -> None:
+                                progress((done * 100 + duration * value) // (3 * total))
+
+                            _encode(args, graph, duration, advance, cancelled)
+                            done += duration
+                    _check_cancelled(cancelled)
+                    args, graph = build_command(plan, segments, path, work, self._renderer)
+                    report = (lambda n: progress(33 + n * 2 // 3)) if total else progress
+                    _encode(args, graph, plan.duration_ms, report, cancelled)
+                finally:
+                    for temp in work.iterdir():
+                        temp.unlink()
+                    work.rmdir()
                 progress(99)
                 _check_cancelled(cancelled)
                 encoded = identity(path)

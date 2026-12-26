@@ -6,6 +6,7 @@ from PySide6.QtWidgets import (
     QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
+from app.core.annotations import clip_composed_duration_ms
 from app.core.events import EVENT_TYPES
 from app.core.filters import filter_clips
 from .asset_selector import asset_labels
@@ -13,10 +14,23 @@ from app.core.models import Clip, Event, Project
 from app.core.timebase import format_time
 
 
+def player_labels(project: Project, event: Event | None) -> tuple[str, str]:
+    """显示前三名球员，悬停展开全部号码与姓名。"""
+    players = [p for p in project.event_players if event and p.event_id == event.event_id]
+    labels = [str(p.shirt_no) if p.shirt_no is not None else p.name for p in players]
+    short = "、".join(labels[:3]) or "—"
+    if len(labels) > 3:
+        short += f" +{len(labels) - 3}"
+    full = "、".join((f"{p.shirt_no} " if p.shirt_no is not None else "") + p.name
+                    for p in players)
+    return short, full.strip() or "—"
+
+
 class ClipList(QWidget):
     """区分程序选中新标记和用户点击回看，前者不改变播放位置。"""
 
     filter_changed = Signal()
+    filters_cleared = Signal()
     selection_changed = Signal()
     locate_requested = Signal()
     preview_requested = Signal()
@@ -52,18 +66,23 @@ class ClipList(QWidget):
         for key, spec in EVENT_TYPES.items():
             self.category.addItem(spec.name, key)
         self.clear_button = QPushButton("清除筛选")
+        self.clear_button.setEnabled(False)
         self.clear_button.clicked.connect(self.reset_filters)
+        self.clear_button.clicked.connect(self.filters_cleared)
         self.team.textChanged.connect(self.filter_changed)
         self.player.textChanged.connect(self.filter_changed)
         self.category.currentIndexChanged.connect(self.filter_changed)
         for control in (self.team, self.player, self.category, self.clear_button):
             filters.addWidget(control)
         layout.addLayout(filters)
-        self.table = QTableWidget(0, 6)
+        self.table = QTableWidget(0, 7)
         self.table.setHorizontalHeaderLabels([
-            "事件", "素材", "事件点", "入点", "出点（不含）", "时长",
+            "事件", "球队", "球员", "素材", "入点–出点", "成片时长", "标注/定格",
         ])
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        header = self.table.horizontalHeader()
+        for column in (4, 5, 6):
+            header.setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
         self.table.verticalHeader().setVisible(False)
         self.table.setAlternatingRowColors(True)
         self.table.setShowGrid(False)
@@ -72,6 +91,7 @@ class ClipList(QWidget):
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.itemSelectionChanged.connect(self.selection_changed)
         self.table.cellClicked.connect(lambda *_: self.locate_requested.emit())
+        self.table.cellDoubleClicked.connect(lambda *_: self.preview_requested.emit())
         self.table.setMinimumHeight(74)
         layout.addWidget(self.table)
 
@@ -96,17 +116,23 @@ class ClipList(QWidget):
         self.filter_changed.emit()
 
     def _write(
-        self, index: int, clip: Clip, event: Event | None, label: str,
+        self, index: int, clip: Clip, event: Event | None, label: str, project: Project,
     ) -> None:
+        players, full = player_labels(project, event)
+        drawings = sum(a.clip_id == clip.clip_id for a in project.annotations)
+        freezes = sum(f.clip_id == clip.clip_id for f in project.freeze_frames)
         values = (
             EVENT_TYPES[event.event_type].name if event else "手选",
-            label, format_time(event.at_ms) if event else "—",
-            format_time(clip.start_ms), format_time(clip.end_ms),
-            format_time(clip.duration_ms),
+            (event.team if event else "") or "—", players, label,
+            f"{format_time(clip.start_ms)}–{format_time(clip.end_ms)}",
+            format_time(clip_composed_duration_ms(project, clip)),
+            f"✎{drawings}  ❄{freezes}",
         )
         for column, text in enumerate(values):
             item = QTableWidgetItem(text)
-            item.setToolTip(text)
+            item.setToolTip(full if column == 2 else text)
+            if column == 0 and event:
+                item.setToolTip(f"{text} · 事件点 {format_time(event.at_ms)}")
             item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             self.table.setItem(index, column, item)
 
@@ -118,14 +144,20 @@ class ClipList(QWidget):
             project, team=self.team.text(), player=self.player.text(),
             event_type=self.category.currentData(),
         )
-        row = 0
+        count = sum((bool(self.team.text().strip()), bool(self.player.text().strip()),
+                     self.category.currentData() is not None))
+        self.clear_button.setEnabled(bool(count))
+        self.clear_button.setText(f"清除筛选 ({count})" if count else "清除筛选")
+        row = -1
         with QSignalBlocker(self.table):
+            self.table.setCurrentCell(-1, -1)
+            self.table.clearSelection()
             self.table.setRowCount(len(self._rows))
             for index, clip in enumerate(self._rows):
-                self._write(index, clip, events.get(clip.event_id), labels[clip.asset_id])
+                self._write(index, clip, events.get(clip.event_id), labels[clip.asset_id], project)
                 if clip.clip_id == clip_id:
                     row = index
-            if self._rows:
+            if self._rows and row >= 0:
                 self.table.setCurrentCell(row, 0)
         self.title.setText(f"片段库   {len(self._rows)} / {len(project.clips)}")
         self.selection_changed.emit()

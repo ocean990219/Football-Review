@@ -1,4 +1,4 @@
-FootballReview V0.1 | Windows offline distribution
+FootballReview V0.2 | Windows offline distribution
 
 This directory includes third-party software. Copyright belongs to the respective
 authors. Keep the complete directory, including _internal/licenses, together.
@@ -6,6 +6,10 @@ authors. Keep the complete directory, including _internal/licenses, together.
 * CPython, Python Software Foundation and contributors. Python license and
   incorporated notices are in licenses/python. https://www.python.org/
 * SQLite, public domain. https://www.sqlite.org/
+* Google Noto Sans SC (fonts/NotoSansSC-VF.ttf).
+  © 2014-2021 Adobe (http://www.adobe.com/), with Reserved Font Name 'Source'.
+  SIL Open Font License 1.1 (OFL-1.1). See licenses/fonts/OFL-1.1.txt.
+  https://fonts.google.com/noto/specimen/Noto+Sans+SC
 * Qt 6, Qt for Python (PySide6 and Shiboken6), The Qt Company Ltd. and
   contributors. Shared libraries and plugins, GNU LGPL version 3.
   https://www.qt.io/ and https://download.qt.io/official_releases/

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "football-review"
-version = "0.1.0.dev0"
+version = "0.2.0"
 description = "Windows 离线足球比赛标记、复盘与集锦导出工具"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -28,8 +28,9 @@ namespaces = false
 [tool.pytest.ini_options]
 minversion = "8.0"
 testpaths = ["tests"]
-pythonpath = ["src"]
-addopts = "-ra --strict-config --strict-markers"
+# UI 与媒体有同名压测模块。保留媒体测试对 test_concat 的直接导入。
+pythonpath = ["src", "tests/media"]
+addopts = "-ra --strict-config --strict-markers --import-mode=importlib"
 markers = [
     "media: 需要真实 ffmpeg 和 ffprobe 的媒体集成测试",
     "gui: 需要 Qt 应用和桌面会话的交互或播放测试",

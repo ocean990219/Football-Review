@@ -2,7 +2,7 @@
 
 from collections.abc import Callable
 
-from PySide6.QtCore import QEvent, QObject, Qt
+from PySide6.QtCore import QEvent, QObject, Qt, Signal
 from PySide6.QtGui import QInputMethodEvent, QKeyEvent
 from PySide6.QtWidgets import (
     QAbstractItemView, QAbstractSpinBox, QApplication, QComboBox,
@@ -38,6 +38,14 @@ _ACTIONS = {
 
 
 _WORKFLOW = {
+    (_KEY.Key_F, _NONE): "freeze",
+    (_KEY.Key_Tab, _NONE): "expand",
+    (_KEY.Key_V, _NONE): "select",
+    (_KEY.Key_T, _NONE): "text",
+    (_KEY.Key_M, _NONE): "magnifier",
+    (_KEY.Key_D, _CTRL): "duplicate",
+    (_KEY.Key_Z, _CTRL): "undo",
+    (_KEY.Key_Y, _CTRL): "redo",
     (_KEY.Key_I, _NONE): "in",
     (_KEY.Key_O, _NONE): "out",
     (_KEY.Key_A, _NONE): "add",
@@ -62,7 +70,8 @@ def _action(event: QKeyEvent, playlist: QWidget | None) -> str | None:
     if playlist is not None:
         action = _WORKFLOW.get((key, modifiers))
         if action == "remove" and not playlist.hasFocus():
-            return None
+            focus = QApplication.focusWidget()
+            return "delete_layer" if focus and focus.objectName() == "videoOverlay" else None
         if action:
             return action
     return _ACTIONS.get((key, modifiers))
@@ -87,6 +96,8 @@ def _editing(widget: QWidget | None) -> bool:
 class ShortcutRouter(QObject):
     """绑定 window 的事件过滤器，向 dispatch 同步传递单个动作名。"""
 
+    comparison_ended = Signal()
+
     def __init__(
         self, window: QWidget, dispatch: Callable[[str], None],
         playlist: QWidget | None = None,
@@ -96,6 +107,7 @@ class ShortcutRouter(QObject):
         self._window = window
         self._dispatch = dispatch
         self._composing: QWidget | None = None
+        self._space_held = False
         QApplication.instance().installEventFilter(self)
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
@@ -105,21 +117,41 @@ class ShortcutRouter(QObject):
             QEvent.Type.FocusOut, QEvent.Type.Hide, QEvent.Type.WindowDeactivate,
         ):
             self._composing = None
-        if kind not in (QEvent.Type.InputMethod, QEvent.Type.KeyPress):
+        if kind not in (QEvent.Type.InputMethod, QEvent.Type.KeyPress, QEvent.Type.KeyRelease,
+                        QEvent.Type.FocusOut, QEvent.Type.WindowDeactivate, QEvent.Type.Hide):
             return False
         if not isinstance(watched, QWidget) or watched.window() is not self._window:
+            return False
+        lost_window = watched is self._window and kind in (
+            QEvent.Type.WindowDeactivate, QEvent.Type.Hide,
+        )
+        if kind == QEvent.Type.FocusOut or lost_window:
+            self._space_held = False
+            self.comparison_ended.emit()
             return False
         if isinstance(event, QInputMethodEvent):
             self._composing = watched if event.preeditString() else None
             return False
         if not isinstance(event, QKeyEvent):
             return False
+        if kind == QEvent.Type.KeyRelease:
+            if self._space_held and event.key() == _KEY.Key_Space and not event.isAutoRepeat():
+                self._space_held = False
+                self.comparison_ended.emit()
+            return False
         action = _action(event, self._playlist)
         if (action is None or self._composing is not None
                 or QApplication.activeModalWidget() is not None
-                or QApplication.activePopupWidget() is not None
-                or _editing(QApplication.focusWidget()) or _editing(watched)):
+                or QApplication.activePopupWidget() is not None):
             return False
+        focus = QApplication.focusWidget()
+        if _editing(focus) or _editing(watched):
+            # 只允许原位编辑器取消自身。组字时 Esc 先交给输入法。
+            if not (action == "escape" and watched is focus
+                    and watched.objectName() == "annotationText"):
+                return False
         if not event.isAutoRepeat():
+            if action == "play":
+                self._space_held = True
             self._dispatch(action)
         return True

@@ -6,12 +6,15 @@ from pathlib import Path
 import sys
 
 from PySide6.QtCore import QTimer
+from PySide6.QtGui import QRawFont
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from app.ui.export_dialog import ExportDialog
 
+from app.rendering import renderer
 from app.media.export import FFmpegExporter
 from app.media.player_factory import create_player
+from app.media.preview_cache import PreviewCache
 from app.media.probe import FFmpegProber
 from app.media.relink import verify_asset
 from app.storage.project import ProjectStore
@@ -26,9 +29,11 @@ def build_window(*, settings_path: str | None = None) -> MainWindow:
     settings = SettingsStore(settings_path)
     path = str(settings.path)
     window = MainWindow(
-        ProjectStore(path), FFmpegProber(), create_player, FFmpegExporter(),
-        path, settings, verify_asset,
+        ProjectStore(path), FFmpegProber(), create_player, FFmpegExporter(renderer),
+        path, settings, verify_asset, renderer.render_annotations, PreviewCache(renderer),
     )
+    # 在主线程完成字体注册，画布命中、原位编辑与后台合成使用同一字族。
+    window.player.canvas.label_family = renderer.label_font_family()
     if settings.path.exists():
         window.files.load_settings()
     return window
@@ -62,9 +67,31 @@ def _smoke(app: QApplication, window: MainWindow, source: str, output: Path) -> 
                           reason=player.backend_label.toolTip())
             phase = "seek"
             player.seek_ms(161000)
-        elif phase == "seek" and player.can_mark:
+        elif phase == "seek" and player.can_mark and player.position_ms == 161000:
             report["position_ms"] = player.position_ms
             window.events.buttons[6].click()
+            phase = "freeze"
+            player.seek_ms(157000)
+        elif phase == "freeze" and player.can_mark and player.position_ms == 157000:
+            player.freeze_button.click()
+            freeze = window.tactics.freeze
+            if not freeze or freeze.at_ms != 157000 or freeze.duration_ms != 3000:
+                raise ValueError("未能在 157000 ms 插入 3 秒定格")
+            label = "前插接应"
+            family, path = renderer.label_font_registration()
+            # 直接查注册成功的文件，避免其他同名字族补字掩盖离线包问题。
+            raw = QRawFont(str(path), 32) if path else QRawFont()
+            report.update(font_family=family, font_path=str(path) if path else "",
+                          chinese_glyphs=raw.isValid() and all(
+                              raw.supportsCharacter(ord(c)) for c in label))
+            canvas = player.canvas
+            canvas.created.emit("text", {"x": 1000, "y": 1500, "text": label},
+                                {"font_size": 32, "color": "#ffdc38"})
+            canvas.created.emit("ellipse", {"x": 4000, "y": 6000, "w": 2000, "h": 1200},
+                                {"width": 8, "color": "#ffdc38"})
+            if (len(canvas.layers) != 2
+                    or any(a.freeze_id != freeze.freeze_id for a in canvas.layers)):
+                raise ValueError("定格未同时显示文字与圆环")
             phase = "save"
             window.files.save(new_path=str(output / "goal.fproj"))
         elif phase == "save" and not window.files.job:
